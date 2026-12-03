@@ -1,11 +1,28 @@
 {
-  "genere_le": "2026-12-02T03:11:02Z",
-  "heure_reference": "2026-12-02T00:00:00Z",
+  "genere_le": "2026-12-03T02:42:16Z",
+  "heure_reference": "2026-12-03T00:00:00Z",
   "run_modele": "00Z",
   "timezone": "UTC",
   "pas_horaires": [],
   "echeances_manquantes": [
-    1
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18
   ],
   "previsions": [],
   "source": "ICON-EU (via DWD Opendata direct)"
