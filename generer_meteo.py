@@ -4,7 +4,7 @@ import glob
 import json
 import warnings
 import requests
-import pandas as pd
+import numpy as np
 import xarray as xr
 from datetime import datetime, timedelta, timezone
 import certifi
@@ -30,12 +30,20 @@ SEUIL_CIN_MAX = 50        # J/kg (CIN ICON : positif, sentinelle -999.9 = pas de
 SEUIL_HTOP_CON_MIN = 2500 # m : convection profonde uniquement (élimine la convection peu profonde)
 
 # Échéances à récupérer : 0 à 18h (pas horaire)
-ECHEANCES_CIBLES = list(range(0, 19)) # [0, 1, 2, ..., 18]
+ECHEANCES_CIBLES = list(range(0, 19))  # [0, 1, 2, ..., 18]
 
 # Paramètres GRIB à télécharger.
 PARAMETRES = ["CAPE_ML", "CIN_ML", "HTOP_CON"]
 
-TIMEOUT_HTTP = 60  # augmenté pour plus de robustesse
+TIMEOUT_HTTP = 60  # secondes
+
+
+def creer_session() -> requests.Session:
+    """Crée une session HTTP avec retries automatiques."""
+    session = requests.Session()
+    retries = Retry(total=3, backoff_factor=1, status_forcelist=[500, 502, 503, 504])
+    session.mount("https://", HTTPAdapter(max_retries=retries))
+    return session
 
 
 def calculer_top_cb_empirique(cape: float) -> int:
@@ -71,36 +79,32 @@ def nettoyer_fichiers_tmp():
 
 
 def generer_url(run_dt: datetime, parametre: str, echeance: int) -> str:
-    """Construit l'URL exacte vers opendata.dwd.de pour ICON-EU."""
-    run_str = f"{run_dt.hour:02d}"
-    date_str = run_dt.strftime("%Y%m%d%H")
-    ech_str = f"{echeance:03d}"
+    """Construit l'URL exacte vers opendata.dwd.de (API NWP v1) pour ICON-EU."""
+    run_iso = run_dt.strftime("%Y-%m-%dT%H")
+    ech_str = f"PT{echeance:03d}H00M"
     return (
-        f"https://opendata.dwd.de/weather/nwp/icon-eu/grib/{run_str}/{parametre.lower()}"
-        f"/icon-eu_europe_regular-lat-lon_single-level_{date_str}_{ech_str}_{parametre.upper()}.grib2.bz2"
+        f"https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p/{parametre.upper()}"
+        f"/r/{run_iso}%3A00/s/{ech_str}.grib2"
     )
 
 
-def trouver_dernier_run() -> datetime:
+def trouver_dernier_run(session: requests.Session) -> datetime:
     """Trouve le dernier run ICON-EU publié (cycles toutes les 3h)."""
     maintenant = datetime.now(timezone.utc)
     heure_run = (maintenant.hour // 3) * 3
     run_test = maintenant.replace(hour=heure_run, minute=0, second=0, microsecond=0)
 
     print(">> Recherche du dernier run ICON-EU disponible...")
-    session = requests.Session()
-    retries = Retry(total=3, backoff_factor=1, status_forcelist=[500, 502, 503, 504])
-    session.mount('https://', HTTPAdapter(max_retries=retries))
 
     for _ in range(8):
         url = generer_url(run_test, "CAPE_ML", 0)
-        print(f"   Test du run {run_test.strftime('%H')}Z...")
+        print(f"   Test du run {run_test.strftime('%Y-%m-%d %H')}Z...")
         try:
             reponse = session.get(url, stream=True, timeout=TIMEOUT_HTTP, verify=certifi.where())
             code = reponse.status_code
             reponse.close()
             if code == 200:
-                print(f"   -> Run {run_test.strftime('%H')}Z trouvé !")
+                print(f"   -> Run {run_test.strftime('%Y-%m-%d %H')}Z trouvé !")
                 return run_test
         except requests.RequestException:
             pass
@@ -109,113 +113,125 @@ def trouver_dernier_run() -> datetime:
     raise Exception("Impossible de trouver un run récent sur les dernières 24h.")
 
 
-def telecharger_et_decompresser(url: str, chemin_dest: str) -> bool:
-    """Télécharge et décompresse. True si succès, False si 404, exception sinon."""
-    session = requests.Session()
-    retries = Retry(total=3, backoff_factor=1, status_forcelist=[500, 502, 503, 504])
-    session.mount('https://', HTTPAdapter(max_retries=retries))
-
+def telecharger_fichier(session: requests.Session, url: str, chemin_dest: str) -> bool:
+    """Télécharge un GRIB2 (décompresse si .bz2). True si succès, False si 404/erreur."""
     try:
         reponse = session.get(url, timeout=TIMEOUT_HTTP, verify=certifi.where())
         if reponse.status_code == 404:
             return False
         reponse.raise_for_status()
+        contenu = bz2.decompress(reponse.content) if url.endswith(".bz2") else reponse.content
         with open(chemin_dest, "wb") as f:
-            f.write(bz2.decompress(reponse.content))
+            f.write(contenu)
         return True
     except requests.RequestException as e:
         print(f"   [!] Erreur téléchargement {url} : {e}")
         return False
 
 
-def charger_grille_france(fichier: str) -> pd.DataFrame:
-    """Ouvre un GRIB2, filtre sur la bbox France (optimisé RAM : filtrage xarray
-    AVANT conversion pandas) et convertit les longitudes en -180/+180.
-    Retourne un DataFrame [latitude, longitude, <nom_variable>].
-    En cas d'erreur, retourne un DataFrame vide."""
-    if not os.path.exists(fichier):
-        return pd.DataFrame(columns=['latitude', 'longitude', 'valeur'])
-
+def charger_tableau_grib(fichier: str) -> np.ndarray | None:
+    """Ouvre un GRIB2 (grille non structurée ICON-EU) et retourne les valeurs 1D."""
+    if not fichier or not os.path.exists(fichier):
+        return None
     try:
         with xr.open_dataset(fichier, engine="cfgrib") as ds:
             nom_var = list(ds.data_vars)[0]
-
-            # Filtrage en coordonnées NATIVES 0-360 (triées, sans discontinuité au méridien).
-            # La bbox France -5.5/+9.5 devient deux intervalles : [354.5, 360] et [0, 9.5].
-            mask = (
-                (ds['latitude'] >= LAT_MIN) & (ds['latitude'] <= LAT_MAX) &
-                (
-                    ((ds['longitude'] >= 360 + LON_MIN) & (ds['longitude'] <= 360)) |
-                    ((ds['longitude'] >= 0) & (ds['longitude'] <= LON_MAX))
-                )
-            )
-            df = ds.where(mask, drop=True).to_dataframe().reset_index()
-
-        df = df.dropna(subset=[nom_var])
-
-        # Conversion en -180/+180 APRÈS le filtrage (sûr sur un DataFrame)
-        df['longitude'] = ((df['longitude'] + 180) % 360) - 180
-
-        return df[['latitude', 'longitude', nom_var]]
+            return np.asarray(ds[nom_var].values).ravel()
     except Exception as e:
         print(f"   [!] Erreur lecture GRIB2 {fichier} : {e}")
-        return pd.DataFrame(columns=['latitude', 'longitude', 'valeur'])
+        return None
 
 
-def extraire_points_orages(fichiers: dict) -> list:
-    """Croise CAPE, CIN et HTOP_CON sur la France et retourne les cellules CB détectées.
-    fichiers = {"CAPE_ML": chemin, "CIN_ML": chemin, "HTOP_CON": chemin ou None}"""
-    df_cape = charger_grille_france(fichiers["CAPE_ML"])
-    if df_cape.empty:
-        return []  # Pas de données CAPE -> aucun point
+def charger_coordonnees_zone(session: requests.Session, run_dt: datetime) -> tuple:
+    """Télécharge CLAT et CLON (grille fixe ICON-EU) et construit le masque de la zone."""
+    print("\n>> Téléchargement des coordonnées grille (CLAT/CLON)...")
+    chemin_lat = os.path.join(DOSSIER_TMP, "clat.grib2")
+    chemin_lon = os.path.join(DOSSIER_TMP, "clon.grib2")
 
-    df_cin = charger_grille_france(fichiers["CIN_ML"])
-    if df_cin.empty:
-        return []  # Pas de CIN -> impossible de filtrer
+    # La grille ICON-EU est fixe : si absent du run courant, tenter le cycle précédent
+    for decalage in (0, 3, 6):
+        dt_coord = run_dt - timedelta(hours=decalage)
+        ok_lat = telecharger_fichier(session, generer_url(dt_coord, "CLAT", 0), chemin_lat)
+        ok_lon = telecharger_fichier(session, generer_url(dt_coord, "CLON", 0), chemin_lon)
+        if ok_lat and ok_lon:
+            lats = charger_tableau_grib(chemin_lat)
+            lons = charger_tableau_grib(chemin_lon)
+            if lats is not None and lons is not None and len(lats) == len(lons):
+                masque = (
+                    (lats >= LAT_MIN)
+                    & (lats <= LAT_MAX)
+                    & (lons >= LON_MIN)
+                    & (lons <= LON_MAX)
+                )
+                print(f"   -> {int(masque.sum())} points dans la zone cible (sur {len(lats)}).")
+                return masque, lats[masque], lons[masque]
 
-    df_cape = df_cape.rename(columns={df_cape.columns[2]: 'cape'})
-    df_cin = df_cin.rename(columns={df_cin.columns[2]: 'cin'})
-    df_final = pd.merge(df_cape, df_cin, on=['latitude', 'longitude'])
+    raise Exception("Impossible de récupérer les coordonnées CLAT/CLON ICON-EU.")
+
+
+def extraire_points_orages(
+    fichiers: dict,
+    masque_zone: np.ndarray,
+    lats_zone: np.ndarray,
+    lons_zone: np.ndarray,
+) -> list:
+    """Croise CAPE, CIN et HTOP_CON sur la zone cible et retourne les points CB détectés."""
+    cape_brut = charger_tableau_grib(fichiers.get("CAPE_ML"))
+    if cape_brut is None or len(cape_brut) != len(masque_zone):
+        return []
+
+    cin_brut = charger_tableau_grib(fichiers.get("CIN_ML"))
+    if cin_brut is None or len(cin_brut) != len(masque_zone):
+        return []
+
+    cape = cape_brut[masque_zone]
+    cin = cin_brut[masque_zone]
 
     htop_disponible = fichiers.get("HTOP_CON") is not None
+    htop = None
     if htop_disponible:
-        df_htop = charger_grille_france(fichiers["HTOP_CON"])
-        if df_htop.empty:
-            # HTOP_CON présent mais illisible : on continue sans
+        htop_brut = charger_tableau_grib(fichiers["HTOP_CON"])
+        if htop_brut is None or len(htop_brut) != len(masque_zone):
             htop_disponible = False
             print("   [!] HTOP_CON illisible, poursuite avec CAPE/CIN seuls.")
         else:
-            df_htop = df_htop.rename(columns={df_htop.columns[2]: 'htop_con'})
-            df_final = pd.merge(df_final, df_htop, on=['latitude', 'longitude'])
+            htop = htop_brut[masque_zone]
 
     # Sentinelle CIN DWD : -999.9 = aucune parcelle convective trouvée => point exclu
-    df_final = df_final[df_final['cin'] > -900]
-
-    # Règle de détection CB
-    condition_cb = (df_final['cape'] >= SEUIL_CAPE_MIN) & (df_final['cin'] <= SEUIL_CIN_MAX)
+    condition_cb = (
+        (~np.isnan(cape))
+        & (~np.isnan(cin))
+        & (cin > -900.0)
+        & (cape >= SEUIL_CAPE_MIN)
+        & (cin <= SEUIL_CIN_MAX)
+    )
     if htop_disponible:
-        # Le modèle doit avoir RÉELLEMENT déclenché de la convection profonde
-        condition_cb &= (df_final['htop_con'] >= SEUIL_HTOP_CON_MIN)
+        condition_cb &= (~np.isnan(htop)) & (htop >= SEUIL_HTOP_CON_MIN)
 
-    df_orages = df_final[condition_cb].copy()
-
-    if df_orages.empty:
+    if not np.any(condition_cb):
         return []
 
-    # Top CB : priorité au sommet convectif du modèle, sinon formule empirique CAPE
+    lats_sel = np.round(lats_zone[condition_cb], 4)
+    lons_sel = np.round(lons_zone[condition_cb], 4)
+    capes_sel = cape[condition_cb].astype(int)
+    cins_sel = cin[condition_cb].astype(int)
+
     if htop_disponible:
-        df_orages['top_cb'] = df_orages['htop_con'].map(top_cb_depuis_htop)
+        tops_sel = [top_cb_depuis_htop(float(v)) for v in htop[condition_cb]]
     else:
-        df_orages['top_cb'] = df_orages['cape'].map(calculer_top_cb_empirique)
+        tops_sel = [calculer_top_cb_empirique(float(v)) for v in cape[condition_cb]]
 
-    # Construction vectorisée (évite iterrows, lent sur des milliers de points)
-    df_orages['lat'] = df_orages['latitude'].round(4)
-    df_orages['lon'] = df_orages['longitude'].round(4)
-    df_orages['cape'] = df_orages['cape'].astype(int)
-    df_orages['cin'] = df_orages['cin'].astype(int)
-    df_orages['modele'] = "ICON-EU"
-
-    return df_orages[['lat', 'lon', 'cape', 'cin', 'top_cb', 'modele']].to_dict('records')
+    return [
+        {
+            "lat": float(la),
+            "lon": float(lo),
+            "cape": int(ca),
+            "cin": int(ci),
+            "top_cb": int(tp),
+            "modele": "ICON-EU",
+        }
+        for la, lo, ca, ci, tp in zip(lats_sel, lons_sel, capes_sel, cins_sel, tops_sel)
+    ]
 
 
 def ecrire_json_atomique(sortie: dict, chemin: str):
@@ -232,7 +248,9 @@ def main():
     os.makedirs(os.path.dirname(FICHIER_SORTIE) or ".", exist_ok=True)
     nettoyer_fichiers_tmp()
 
-    run_dt = trouver_dernier_run()
+    session = creer_session()
+    run_dt = trouver_dernier_run(session)
+    masque_zone, lats_zone, lons_zone = charger_coordonnees_zone(session, run_dt)
 
     orages_par_heure = {}
     pas_horaires_dispos = []
@@ -243,13 +261,12 @@ def main():
     for ech in ECHEANCES_CIBLES:
         print(f"\n--- Échéance H+{ech} ---")
 
-        # Téléchargement de tous les paramètres
         fichiers = {}
         erreur_fatale = False
         for param in PARAMETRES:
             chemin = os.path.join(DOSSIER_TMP, f"{param.lower()}_{ech:03d}.grib2")
             url = generer_url(run_dt, param, ech)
-            succes = telecharger_et_decompresser(url, chemin)
+            succes = telecharger_fichier(session, url, chemin)
 
             if not succes:
                 if param == "HTOP_CON":
@@ -267,8 +284,8 @@ def main():
             echeances_manquantes.append(ech)
             continue
 
-        points_orages = extraire_points_orages(fichiers)
-        print(f"   -> {len(points_orages)} cellules CB détectées.")
+        points_orages = extraire_points_orages(fichiers, masque_zone, lats_zone, lons_zone)
+        print(f"   -> {len(points_orages)} points CB détectés.")
 
         if len(points_orages) > 0:
             orages_par_heure[ech] = points_orages
@@ -281,7 +298,6 @@ def main():
 
     print("\n>> Structuration au format historique avec clustering des cellules...")
 
-    # --- CLUSTERING DES CELLULES (ajout) ---
     cellules_par_heure = traiter_previsions_orages(orages_par_heure)
 
     previsions_liste = []
@@ -291,7 +307,7 @@ def main():
             "heure": h,
             "validite_utc": validite.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "points": orages_par_heure.get(h, []),
-            "cellules": cellules_par_heure.get(h, []),   # <-- AJOUT
+            "cellules": cellules_par_heure.get(h, []),
         })
 
     sortie = {
@@ -302,7 +318,7 @@ def main():
         "pas_horaires": pas_horaires_dispos,
         "echeances_manquantes": echeances_manquantes,
         "previsions": previsions_liste,
-        "source": "ICON-EU (via DWD Opendata direct)"
+        "source": "ICON-EU (via DWD Opendata v1)",
     }
 
     ecrire_json_atomique(sortie, FICHIER_SORTIE)
