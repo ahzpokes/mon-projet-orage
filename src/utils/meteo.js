@@ -84,6 +84,58 @@ export function lisserPolygoneGeoJSON(geometry, iterations = 2) {
   return geometry;
 }
 
+function pointDansAnneau(lon, lat, anneau) {
+  let dedans = false;
+  for (let i = 0, j = anneau.length - 1; i < anneau.length; j = i++) {
+    const xi = anneau[i][0];
+    const yi = anneau[i][1];
+    const xj = anneau[j][0];
+    const yj = anneau[j][1];
+    const intersect =
+      yi > lat !== yj > lat &&
+      lon < ((xj - xi) * (lat - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) dedans = !dedans;
+  }
+  return dedans;
+}
+
+function pointDansPolygoneGeoJSON(lon, lat, geometry) {
+  if (!geometry || !geometry.coordinates) return false;
+  if (geometry.type === "Polygon") {
+    return pointDansAnneau(lon, lat, geometry.coordinates[0] || []);
+  }
+  if (geometry.type === "MultiPolygon") {
+    return geometry.coordinates.some((poly) =>
+      pointDansAnneau(lon, lat, poly[0] || [])
+    );
+  }
+  return false;
+}
+
+export function detecterAccsCellule(cell, accFeatures = []) {
+  if (!cell || !accFeatures.length) return [];
+  const pointsTest = [[cell.lon_centre, cell.lat_centre]];
+  const coords =
+    cell.polygone_geojson?.type === "Polygon"
+      ? cell.polygone_geojson.coordinates[0] || []
+      : [];
+  const step = Math.max(1, Math.floor(coords.length / 8));
+  for (let i = 0; i < coords.length; i += step) {
+    pointsTest.push(coords[i]);
+  }
+
+  const trouves = [];
+  for (const feat of accFeatures) {
+    const id = feat.properties?.id;
+    if (!id) continue;
+    const hit = pointsTest.some(([lon, lat]) =>
+      pointDansPolygoneGeoJSON(lon, lat, feat.geometry)
+    );
+    if (hit) trouves.push(id);
+  }
+  return trouves;
+}
+
 export async function rechercherLieuPhoton(query, signal) {
   const q = query.trim();
   if (q.length < 2) return [];
@@ -122,13 +174,13 @@ const MODELES_OPEN_METEO = [
   { key: "ecmwf_ifs025", label: "ECMWF" },
 ];
 
-export async function chargerConsensusOpenMeteo(lat, lon, signal) {
+export async function chargerConsensusOpenMeteo(lat, lon, validiteUtc, signal) {
   const params = new URLSearchParams({
     latitude: Number(lat).toFixed(4),
     longitude: Number(lon).toFixed(4),
     hourly: "cape,precipitation,wind_gusts_10m",
     models: MODELES_OPEN_METEO.map((m) => m.key).join(","),
-    forecast_days: "1",
+    forecast_days: "2",
     timezone: "UTC",
   });
   const res = await fetch(
@@ -138,25 +190,34 @@ export async function chargerConsensusOpenMeteo(lat, lon, signal) {
   if (!res.ok) throw new Error("Open-Meteo indisponible");
   const data = await res.json();
   const hourly = data.hourly || {};
+  const times = Array.isArray(hourly.time) ? hourly.time : [];
 
-  const maxOf = (arr) => {
+  const targetHour = validiteUtc ? `${validiteUtc.slice(0, 13)}:00` : null;
+  const idxExact = targetHour ? times.indexOf(targetHour) : -1;
+
+  const valAt = (arr, isFloat = false) => {
     if (!Array.isArray(arr)) return null;
-    const nums = arr.filter((v) => typeof v === "number" && Number.isFinite(v));
-    return nums.length ? Math.round(Math.max(...nums)) : null;
+    if (idxExact >= 0) {
+      const v = arr[idxExact];
+      if (typeof v !== "number" || !Number.isFinite(v)) return null;
+      return isFloat ? Number(v.toFixed(1)) : Math.round(v);
+    }
+    const nums = arr.slice(0, 24).filter((v) => typeof v === "number" && Number.isFinite(v));
+    if (!nums.length) return null;
+    const m = Math.max(...nums);
+    return isFloat ? Number(m.toFixed(1)) : Math.round(m);
   };
 
-  const sumMaxRain = (arr) => {
-    if (!Array.isArray(arr)) return null;
-    const nums = arr.filter((v) => typeof v === "number" && Number.isFinite(v));
-    return nums.length ? Number(Math.max(...nums).toFixed(1)) : null;
+  return {
+    exactTime: idxExact >= 0 ? targetHour : null,
+    isFallback24h: idxExact < 0,
+    rows: MODELES_OPEN_METEO.map((m) => ({
+      modele: m.label,
+      cape: valAt(hourly[`cape_${m.key}`], false),
+      pluieMm: valAt(hourly[`precipitation_${m.key}`], true),
+      rafaleKmh: valAt(hourly[`wind_gusts_10m_${m.key}`], false),
+    })),
   };
-
-  return MODELES_OPEN_METEO.map((m) => ({
-    modele: m.label,
-    capeMax: maxOf(hourly[`cape_${m.key}`]),
-    pluieMaxMm: sumMaxRain(hourly[`precipitation_${m.key}`]),
-    rafaleMaxKmh: maxOf(hourly[`wind_gusts_10m_${m.key}`]),
-  }));
 }
 
 export async function chargerDernierRadarRainViewer(signal) {

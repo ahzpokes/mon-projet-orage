@@ -10,6 +10,8 @@ function iconeTendanceLabel(tendance) {
   return "";
 }
 
+const EMPTY_ATC_FC = { type: "FeatureCollection", features: [] };
+
 function construirePointsFC(points) {
   const features = [];
   for (const p of points) {
@@ -52,6 +54,9 @@ function construireCellulesFC(cellules) {
       aire_km2: cell.aire_km2,
       lat_centre: cell.lat_centre,
       lon_centre: cell.lon_centre,
+      secteurs_atc_str: Array.isArray(cell.secteurs_atc) ? cell.secteurs_atc.join(" · ") : "",
+      vitesse_kmh: Number.isFinite(cell.vitesse_kmh) ? cell.vitesse_kmh : -1,
+      cap_deg: Number.isFinite(cell.cap_deg) ? cell.cap_deg : -1,
     };
     features.push({
       type: "Feature",
@@ -75,9 +80,11 @@ function construireCellulesFC(cellules) {
 export default function CarteMeteo({
   points = [],
   cellules = [],
+  secteursAtc = null,
   showHeatmap = true,
   showCellules = true,
   showLabels = true,
+  showAtc = true,
   showRadar = false,
   radarTileUrl = null,
   selectedCellId = null,
@@ -94,14 +101,17 @@ export default function CarteMeteo({
 
   const pointsMemo = useMemo(() => construirePointsFC(points), [points]);
   const cellulesMemo = useMemo(() => construireCellulesFC(cellules), [cellules]);
+  const atcMemo = useMemo(() => secteursAtc || EMPTY_ATC_FC, [secteursAtc]);
 
   const latestRef = useRef({
     pointsFC: pointsMemo,
     cellulesFC: cellulesMemo,
+    atcFC: atcMemo,
     cellulesRaw: cellules,
     showHeatmap,
     showCellules,
     showLabels,
+    showAtc,
     showRadar,
     radarTileUrl,
     selectedCellId,
@@ -113,10 +123,12 @@ export default function CarteMeteo({
     latestRef.current = {
       pointsFC: pointsMemo,
       cellulesFC: cellulesMemo,
+      atcFC: atcMemo,
       cellulesRaw: cellules,
       showHeatmap,
       showCellules,
       showLabels,
+      showAtc,
       showRadar,
       radarTileUrl,
       selectedCellId,
@@ -126,10 +138,12 @@ export default function CarteMeteo({
     onCellSelect,
     pointsMemo,
     cellulesMemo,
+    atcMemo,
     cellules,
     showHeatmap,
     showCellules,
     showLabels,
+    showAtc,
     showRadar,
     radarTileUrl,
     selectedCellId,
@@ -169,6 +183,7 @@ export default function CarteMeteo({
       const cur = latestRef.current;
 
       map.addSource("cape-points", { type: "geojson", data: cur.pointsFC });
+      map.addSource("secteurs-atc", { type: "geojson", data: cur.atcFC });
       map.addSource("cellules-polys", { type: "geojson", data: cur.cellulesFC.polys });
       map.addSource("cellules-labels-src", { type: "geojson", data: cur.cellulesFC.labels });
 
@@ -218,6 +233,38 @@ export default function CarteMeteo({
           ],
           "heatmap-opacity": 0.78,
           "heatmap-opacity-transition": { duration: 300 },
+        },
+      });
+
+      // 1b. Contour et label LFEE ACC uniquement
+      map.addLayer({
+        id: "atc-acc-line",
+        type: "line",
+        source: "secteurs-atc",
+        layout: {
+          visibility: cur.showAtc ? "visible" : "none",
+        },
+        paint: {
+          "line-color": "rgba(56, 189, 248, 0.65)",
+          "line-width": 1.8,
+        },
+      });
+
+      map.addLayer({
+        id: "atc-acc-labels",
+        type: "symbol",
+        source: "secteurs-atc",
+        layout: {
+          visibility: cur.showAtc ? "visible" : "none",
+          "text-field": "LFEE ACC",
+          "text-size": 11,
+          "text-letter-spacing": 0.12,
+          "text-allow-overlap": false,
+        },
+        paint: {
+          "text-color": "rgba(125, 211, 252, 0.85)",
+          "text-halo-color": "rgba(7, 11, 20, 0.9)",
+          "text-halo-width": 1.4,
         },
       });
 
@@ -359,6 +406,9 @@ export default function CarteMeteo({
             cape_max: Number(p.cape_max),
             top_cb_fl_max: Number(p.top_cb_fl_max),
             nb_points: Number(p.nb_points),
+            secteurs_atc_str: p.secteurs_atc_str || "",
+            vitesse_kmh: Number(p.vitesse_kmh),
+            cap_deg: Number(p.cap_deg),
             x: e.point.x,
             y: e.point.y,
           });
@@ -432,6 +482,12 @@ export default function CarteMeteo({
     map.getSource("cellules-labels-src")?.setData(cellulesMemo.labels);
   }, [pointsMemo, cellulesMemo]);
 
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !loadedRef.current) return;
+    map.getSource("secteurs-atc")?.setData(atcMemo);
+  }, [atcMemo]);
+
   // Visibilité des couches et sélection
   useEffect(() => {
     const map = mapRef.current;
@@ -439,6 +495,13 @@ export default function CarteMeteo({
 
     if (map.getLayer("cape-heatmap")) {
       map.setLayoutProperty("cape-heatmap", "visibility", showHeatmap ? "visible" : "none");
+    }
+
+    const visAtc = showAtc ? "visible" : "none";
+    for (const id of ["atc-acc-line", "atc-acc-labels"]) {
+      if (map.getLayer(id)) {
+        map.setLayoutProperty(id, "visibility", visAtc);
+      }
     }
 
     const visCell = showCellules ? "visible" : "none";
@@ -464,7 +527,7 @@ export default function CarteMeteo({
         showCellules && showLabels ? "visible" : "none"
       );
     }
-  }, [showHeatmap, showCellules, showLabels, selectedCellId]);
+  }, [showHeatmap, showCellules, showLabels, showAtc, selectedCellId]);
 
   // Couche radar RainViewer optionnelle
   useEffect(() => {

@@ -5,6 +5,7 @@ import {
   chargerConsensusOpenMeteo,
   chargerDernierRadarRainViewer,
   couleurCAPE,
+  detecterAccsCellule,
   formaterDateTU,
   formaterJourTU,
   formaterTU,
@@ -68,9 +69,11 @@ export default function App() {
   const [showHeatmap, setShowHeatmap] = useState(true);
   const [showCellules, setShowCellules] = useState(true);
   const [showLabels, setShowLabels] = useState(true);
+  const [showAtc, setShowAtc] = useState(true);
   const [showRadar, setShowRadar] = useState(false);
   const [radarInfo, setRadarInfo] = useState(null);
   const [radarError, setRadarError] = useState(null);
+  const [secteursAtc, setSecteursAtc] = useState(null);
 
   // Sélection & centrage
   const [selectedCell, setSelectedCell] = useState(null);
@@ -152,6 +155,18 @@ export default function App() {
     return () => controller.abort();
   }, [sourceMode]);
 
+  // Chargement des limites ACC / secteurs ATC européens
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch("secteurs_atc.geojson", { signal: controller.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((geo) => {
+        if (geo) setSecteursAtc(geo);
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, []);
+
   const previsions = useMemo(() => donnees?.previsions || [], [donnees]);
 
   // Boucle animation timeline
@@ -207,19 +222,31 @@ export default function App() {
     };
   }, [query]);
 
-  // Consensus multi-modèles Open-Meteo au clic sur une cellule
+  // Consensus multi-modèles Open-Meteo aligné sur l'échéance sélectionnée
+  const selectedLat = selectedCell?.lat_centre ?? null;
+  const selectedLon = selectedCell?.lon_centre ?? null;
+  const selectedId = selectedCell?.id ?? null;
+
   useEffect(() => {
-    if (!selectedCell) return undefined;
+    if (!selectedId || selectedLat === null || selectedLon === null) return undefined;
     const controller = new AbortController();
+    const curPrev = previsions[Math.min(indexHeure, Math.max(0, previsions.length - 1))];
+    const curRef = donnees ? new Date(donnees.heure_reference || donnees.genere_le) : null;
+    const validiteTarget =
+      curPrev?.validite_utc ||
+      (curRef && curPrev
+        ? new Date(curRef.getTime() + Number(curPrev.heure) * 3600000).toISOString()
+        : null);
 
     chargerConsensusOpenMeteo(
-      selectedCell.lat_centre,
-      selectedCell.lon_centre,
+      selectedLat,
+      selectedLon,
+      validiteTarget,
       controller.signal
     )
-      .then((rows) => {
+      .then((res) => {
         setConsensusError(null);
-        setConsensus(rows);
+        setConsensus(res);
         setConsensusLoading(false);
       })
       .catch((err) => {
@@ -230,7 +257,7 @@ export default function App() {
       });
 
     return () => controller.abort();
-  }, [selectedCell]);
+  }, [selectedId, selectedLat, selectedLon, indexHeure, previsions, donnees]);
 
   const handleSelectCell = useCallback((cell) => {
     setSelectedCell(cell);
@@ -288,6 +315,27 @@ export default function App() {
     setResultatsLieu([]);
   };
 
+  const accFeatures = useMemo(
+    () =>
+      (secteursAtc?.features || []).filter(
+        (f) => f.properties?.type_espace === "ACC"
+      ),
+    [secteursAtc]
+  );
+
+  const indexSur =
+    previsions.length > 0 ? Math.min(indexHeure, previsions.length - 1) : 0;
+  const donneesCourantes = previsions[indexSur] || null;
+
+  const cellulesActuelles = useMemo(() => {
+    const raw = donneesCourantes?.cellules ?? [];
+    if (!accFeatures.length) return raw;
+    return raw.map((c) => ({
+      ...c,
+      secteurs_atc: c.secteurs_atc || detecterAccsCellule(c, accFeatures),
+    }));
+  }, [donneesCourantes, accFeatures]);
+
   if (chargement) {
     return (
       <div className="etat-plein-ecran">
@@ -318,11 +366,9 @@ export default function App() {
   const ageHeures = donnees.ageHeures ?? 0;
   const donneesPerimees = ageHeures > 12;
 
-  const indexSur = Math.min(indexHeure, previsions.length - 1);
-  const donneesCourantes = previsions[indexSur];
   const echeanceCourante = Number(donneesCourantes.heure);
   const pointsActuels = donneesCourantes?.points ?? [];
-  const cellulesActuelles = donneesCourantes?.cellules ?? [];
+  const htopDisponible = donneesCourantes?.htop_disponible !== false;
 
   const heureAffichee = donneesCourantes?.validite_utc
     ? new Date(donneesCourantes.validite_utc)
@@ -355,9 +401,11 @@ export default function App() {
       <CarteMeteo
         points={pointsActuels}
         cellules={cellulesActuelles}
+        secteursAtc={secteursAtc}
         showHeatmap={showHeatmap}
         showCellules={showCellules}
         showLabels={showLabels}
+        showAtc={showAtc}
         showRadar={showRadar}
         radarTileUrl={radarInfo?.tileUrl || null}
         selectedCellId={selectedCell?.id || null}
@@ -407,6 +455,11 @@ export default function App() {
             <div className="alerte-perimee">
               Run archivé ({Math.round(ageHeures)} h) — relancer{" "}
               <code>generer_meteo.py</code> pour le temps réel
+            </div>
+          )}
+          {!htopDisponible && (
+            <div className="alerte-degradee">
+              Mode dégradé : sans déclencheur convectif (CAPE/CIN seuls)
             </div>
           )}
         </div>
@@ -464,6 +517,14 @@ export default function App() {
                 onChange={(e) => setShowLabels(e.target.checked)}
               />
               <span>Sommets FL</span>
+            </label>
+            <label className="toggle-pill">
+              <input
+                type="checkbox"
+                checked={showAtc}
+                onChange={(e) => setShowAtc(e.target.checked)}
+              />
+              <span>LFEE ACC</span>
             </label>
             <label className="toggle-pill">
               <input
@@ -539,11 +600,18 @@ export default function App() {
                 <strong>FL{tooltip.top_cb_fl_max}</strong>
                 <span>{tooltip.classe_sommet}</span>
               </div>
+              {tooltip.secteurs_atc_str && (
+                <div className="tooltip-atc">ACC : {tooltip.secteurs_atc_str}</div>
+              )}
               <div>
                 Couverture : <strong>{tooltip.couverture_pct}%</strong> (
                 {tooltip.classe_couverture})
               </div>
-              <div>Tendance : {tooltip.tendance.replace("_", " ")}</div>
+              <div>
+                Tendance : {tooltip.tendance.replace("_", " ")}
+                {tooltip.vitesse_kmh >= 0 &&
+                  ` · ${tooltip.vitesse_kmh} km/h (${tooltip.cap_deg}°)`}
+              </div>
               <div>CAPE max : {tooltip.cape_max} J/kg</div>
               <div className="tooltip-sub">
                 {tooltip.nb_points} pts · Cliquer pour consensus

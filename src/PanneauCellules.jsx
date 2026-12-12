@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { formaterTU } from "./utils/meteo";
 
 const ORDRE_COUVERTURE = { forte: 3, moyenne: 2, eparse: 1 };
 const ORDRE_TENDANCE = {
@@ -51,6 +52,12 @@ export default function PanneauCellules({
     return (b.top_cb_fl_max || 0) - (a.top_cb_fl_max || 0);
   });
 
+  const consensusLabel = consensus?.exactTime
+    ? `Échéance exacte · ${formaterTU(new Date(`${consensus.exactTime}Z`))}`
+    : consensus?.isFallback24h
+    ? "Démo archivée · Aperçu 24h actuelles"
+    : "Open-Meteo";
+
   return (
     <aside className={`panneau-cellules ${ouvert ? "" : "replie"}`}>
       <div className="panneau-header">
@@ -76,6 +83,11 @@ export default function PanneauCellules({
               <div className="consensus-head">
                 <span>
                   Consensus · <strong>FL{selectedCell.top_cb_fl_max}</strong>
+                  {selectedCell.secteurs_atc?.length > 0 && (
+                    <span className="atc-pill">
+                      {selectedCell.secteurs_atc.join(" · ")}
+                    </span>
+                  )}
                 </span>
                 <button
                   type="button"
@@ -88,8 +100,11 @@ export default function PanneauCellules({
               </div>
               <div className="consensus-sub">
                 {selectedCell.lat_centre.toFixed(2)}°N,{" "}
-                {selectedCell.lon_centre.toFixed(2)}°E · Open-Meteo 24h
+                {selectedCell.lon_centre.toFixed(2)}°E
+                {Number.isFinite(selectedCell.vitesse_kmh) &&
+                  ` · ${selectedCell.vitesse_kmh} km/h (${selectedCell.cap_deg}°)`}
               </div>
+              <div className="consensus-time">{consensusLabel}</div>
 
               {consensusLoading && (
                 <div className="consensus-etat">Interrogation des modèles…</div>
@@ -97,7 +112,7 @@ export default function PanneauCellules({
               {consensusError && (
                 <div className="consensus-etat erreur">{consensusError}</div>
               )}
-              {!consensusLoading && !consensusError && consensus && (
+              {!consensusLoading && !consensusError && consensus?.rows && (
                 <div className="consensus-grid">
                   <div className="consensus-row head">
                     <span>Modèle</span>
@@ -105,19 +120,15 @@ export default function PanneauCellules({
                     <span>Pluie</span>
                     <span>Raf.</span>
                   </div>
-                  {consensus.map((row) => (
+                  {consensus.rows.map((row) => (
                     <div key={row.modele} className="consensus-row">
                       <span className="c-mod">{row.modele}</span>
+                      <span>{row.cape !== null ? `${row.cape}` : "—"}</span>
                       <span>
-                        {row.capeMax !== null ? `${row.capeMax}` : "—"}
+                        {row.pluieMm !== null ? `${row.pluieMm}mm` : "—"}
                       </span>
                       <span>
-                        {row.pluieMaxMm !== null ? `${row.pluieMaxMm}mm` : "—"}
-                      </span>
-                      <span>
-                        {row.rafaleMaxKmh !== null
-                          ? `${row.rafaleMaxKmh}km/h`
-                          : "—"}
+                        {row.rafaleKmh !== null ? `${row.rafaleKmh}km/h` : "—"}
                       </span>
                     </div>
                   ))}
@@ -151,6 +162,11 @@ export default function PanneauCellules({
                       >
                         {cell.classe_couverture}
                       </span>
+                      {cell.secteurs_atc?.length > 0 && (
+                        <span className="cell-atc">
+                          {cell.secteurs_atc.slice(0, 2).join("/")}
+                        </span>
+                      )}
                       <span className={`cell-tendance tend-${cell.tendance}`}>
                         {iconeTendance(cell.tendance)}{" "}
                         {LIBELLES_TENDANCE[cell.tendance] || cell.tendance}
@@ -159,7 +175,11 @@ export default function PanneauCellules({
                     <div className="cellule-meta">
                       <span>CAPE {cell.cape_max} J/kg</span>
                       <span>Couv. {cell.couverture_pct}%</span>
-                      <span>{cell.nb_points} pts</span>
+                      <span>
+                        {Number.isFinite(cell.vitesse_kmh)
+                          ? `${cell.vitesse_kmh} km/h`
+                          : `${cell.nb_points} pts`}
+                      </span>
                     </div>
                   </button>
                 );
