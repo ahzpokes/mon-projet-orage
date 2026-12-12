@@ -57,6 +57,10 @@ function construireCellulesFC(cellules) {
       secteurs_atc_str: Array.isArray(cell.secteurs_atc) ? cell.secteurs_atc.join(" · ") : "",
       vitesse_kmh: Number.isFinite(cell.vitesse_kmh) ? cell.vitesse_kmh : -1,
       cap_deg: Number.isFinite(cell.cap_deg) ? cell.cap_deg : -1,
+      confiance: cell.confiance || "",
+      score_modeles: Number.isFinite(cell.score_modeles) ? cell.score_modeles : -1,
+      nb_modeles_eval: Number.isFinite(cell.nb_modeles_eval) ? cell.nb_modeles_eval : 0,
+      arome_confirme: cell.arome_confirme === true ? 1 : cell.arome_confirme === false ? 0 : -1,
     };
     features.push({
       type: "Feature",
@@ -409,6 +413,10 @@ export default function CarteMeteo({
             secteurs_atc_str: p.secteurs_atc_str || "",
             vitesse_kmh: Number(p.vitesse_kmh),
             cap_deg: Number(p.cap_deg),
+            confiance: p.confiance || "",
+            score_modeles: Number(p.score_modeles),
+            nb_modeles_eval: Number(p.nb_modeles_eval),
+            arome_confirme: Number(p.arome_confirme),
             x: e.point.x,
             y: e.point.y,
           });

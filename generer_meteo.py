@@ -14,6 +14,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from clustering_orages import traiter_previsions_orages
+from scoring_cellules import enrichir_confiance_previsions
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(line_buffering=True)
@@ -475,6 +476,12 @@ def main():
             "points": orages_par_heure.get(h, []),
             "cellules": cellules_par_heure.get(h, []),
         })
+
+    print("\n>> Calcul de la confiance multi-modèles (AROME/ICON-D2/ARPEGE/ECMWF)...")
+    try:
+        enrichir_confiance_previsions(previsions_liste, session=session)
+    except Exception as e:
+        print(f"   [!] Scoring multi-modèles ignoré : {e}")
 
     source_label = "ICON-D2 + ICON-EU (DWD v1)" if d2_actif else "ICON-EU (DWD v1)"
     sortie = {

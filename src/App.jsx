@@ -609,6 +609,12 @@ export default function App() {
                   ` · ${tooltip.vitesse_kmh} km/h (${tooltip.cap_deg}°)`}
               </div>
               <div>CAPE max : {tooltip.cape_max} J/kg</div>
+              {tooltip.nb_modeles_eval > 0 && (
+                <div className={`tooltip-conf conf-${tooltip.confiance || "faible"}`}>
+                  Confiance : {tooltip.score_modeles}/{tooltip.nb_modeles_eval} modèles
+                  {tooltip.arome_confirme === 1 ? " · AROME ✓" : ""}
+                </div>
+              )}
               <div className="tooltip-sub">
                 {tooltip.nb_points} pts · Cliquer pour consensus
               </div>

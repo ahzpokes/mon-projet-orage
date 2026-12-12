@@ -546,6 +546,38 @@ body,
   margin-bottom: 2px;
 }
 
+.cell-conf,
+.tooltip-conf {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+}
+
+.tooltip-conf {
+  display: inline-block;
+  margin-top: 3px;
+}
+
+.conf-elevee {
+  background: rgba(52, 211, 153, 0.16);
+  border-color: rgba(52, 211, 153, 0.4);
+  color: #6ee7b7;
+}
+
+.conf-moyenne {
+  background: rgba(251, 191, 36, 0.14);
+  border-color: rgba(251, 191, 36, 0.35);
+  color: #fcd34d;
+}
+
+.conf-faible {
+  background: rgba(248, 113, 113, 0.14);
+  border-color: rgba(248, 113, 113, 0.35);
+  color: #fca5a5;
+}
+
 .cell-tendance {
   margin-left: auto;
   font-size: 10.5px;

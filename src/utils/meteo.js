@@ -175,18 +175,33 @@ const MODELES_OPEN_METEO = [
 ];
 
 export async function chargerConsensusOpenMeteo(lat, lon, validiteUtc, signal) {
+  const dateTarget = validiteUtc ? new Date(validiteUtc) : null;
+  const estHistorique =
+    dateTarget &&
+    Number.isFinite(dateTarget.getTime()) &&
+    Date.now() - dateTarget.getTime() > 24 * 3600 * 1000;
+
+  const baseUrl = estHistorique
+    ? "https://historical-forecast-api.open-meteo.com/v1/forecast"
+    : "https://api.open-meteo.com/v1/forecast";
+
   const params = new URLSearchParams({
     latitude: Number(lat).toFixed(4),
     longitude: Number(lon).toFixed(4),
     hourly: "cape,precipitation,wind_gusts_10m",
     models: MODELES_OPEN_METEO.map((m) => m.key).join(","),
-    forecast_days: "2",
     timezone: "UTC",
   });
-  const res = await fetch(
-    `https://api.open-meteo.com/v1/forecast?${params.toString()}`,
-    { signal }
-  );
+
+  if (estHistorique) {
+    const jour = validiteUtc.slice(0, 10);
+    params.set("start_date", jour);
+    params.set("end_date", jour);
+  } else {
+    params.set("forecast_days", "2");
+  }
+
+  const res = await fetch(`${baseUrl}?${params.toString()}`, { signal });
   if (!res.ok) throw new Error("Open-Meteo indisponible");
   const data = await res.json();
   const hourly = data.hourly || {};
@@ -210,6 +225,7 @@ export async function chargerConsensusOpenMeteo(lat, lon, validiteUtc, signal) {
 
   return {
     exactTime: idxExact >= 0 ? targetHour : null,
+    isHistorical: Boolean(estHistorique && idxExact >= 0),
     isFallback24h: idxExact < 0,
     rows: MODELES_OPEN_METEO.map((m) => ({
       modele: m.label,

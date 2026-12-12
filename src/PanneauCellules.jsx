@@ -52,7 +52,9 @@ export default function PanneauCellules({
     return (b.top_cb_fl_max || 0) - (a.top_cb_fl_max || 0);
   });
 
-  const consensusLabel = consensus?.exactTime
+  const consensusLabel = consensus?.isHistorical
+    ? `Archive Open-Meteo · ${formaterTU(new Date(`${consensus.exactTime}Z`))}`
+    : consensus?.exactTime
     ? `Échéance exacte · ${formaterTU(new Date(`${consensus.exactTime}Z`))}`
     : consensus?.isFallback24h
     ? "Démo archivée · Aperçu 24h actuelles"
@@ -165,6 +167,15 @@ export default function PanneauCellules({
                       {cell.secteurs_atc?.length > 0 && (
                         <span className="cell-atc">
                           {cell.secteurs_atc.slice(0, 2).join("/")}
+                        </span>
+                      )}
+                      {cell.nb_modeles_eval > 0 && (
+                        <span
+                          className={`cell-conf conf-${cell.confiance || "faible"}`}
+                          title="Accord multi-modèles (AROME / ICON-D2 / ARPEGE / ECMWF)"
+                        >
+                          {cell.arome_confirme === true ? "AROME ✓ " : ""}
+                          {cell.score_modeles}/{cell.nb_modeles_eval}
                         </span>
                       )}
                       <span className={`cell-tendance tend-${cell.tendance}`}>
