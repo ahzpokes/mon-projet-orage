@@ -56,6 +56,7 @@ function preparerDonnees(data) {
 
 export default function App() {
   const [sourceMode, setSourceMode] = useState("live");
+  const [allowAutoFallback, setAllowAutoFallback] = useState(true);
   const [fallbackDemo, setFallbackDemo] = useState(false);
   const [donnees, setDonnees] = useState(null);
   const [indexHeure, setIndexHeure] = useState(0);
@@ -102,6 +103,7 @@ export default function App() {
         const prepared = preparerDonnees(data);
         if (
           sourceMode === "live" &&
+          allowAutoFallback &&
           (prepared.donnees.previsions.length === 0 ||
             prepared.totalCellules === 0)
         ) {
@@ -126,7 +128,7 @@ export default function App() {
       })
       .catch((err) => {
         if (err.name === "AbortError") return undefined;
-        if (sourceMode === "live") {
+        if (sourceMode === "live" && allowAutoFallback) {
           return fetch("demo_24aout.json", { signal: controller.signal })
             .then((r) => {
               if (!r.ok) throw new Error(err.message);
@@ -153,7 +155,7 @@ export default function App() {
       });
 
     return () => controller.abort();
-  }, [sourceMode]);
+  }, [sourceMode, allowAutoFallback]);
 
   // Chargement des limites ACC / secteurs ATC européens
   useEffect(() => {
@@ -293,6 +295,7 @@ export default function App() {
 
   const handleChangeSourceMode = (mode) => {
     if (mode === sourceMode) return;
+    setAllowAutoFallback(false);
     setLectureActive(false);
     setChargement(true);
     setErreur(null);
@@ -344,19 +347,11 @@ export default function App() {
     );
   }
 
-  if (erreur) {
+  if (erreur || !donnees) {
     return (
       <div className="etat-plein-ecran">
-        <div className="carte-statut erreur">Erreur : {erreur}</div>
-      </div>
-    );
-  }
-
-  if (previsions.length === 0) {
-    return (
-      <div className="etat-plein-ecran">
-        <div className="carte-statut">
-          Aucune échéance disponible dans <code>previsions_orages.json</code>.
+        <div className="carte-statut erreur">
+          Erreur : {erreur || "Données indisponibles"}
         </div>
       </div>
     );
@@ -366,7 +361,8 @@ export default function App() {
   const ageHeures = donnees.ageHeures ?? 0;
   const donneesPerimees = ageHeures > 12;
 
-  const echeanceCourante = Number(donneesCourantes.heure);
+  const aucunePrevision = previsions.length === 0;
+  const echeanceCourante = donneesCourantes ? Number(donneesCourantes.heure) : 0;
   const pointsActuels = donneesCourantes?.points ?? [];
   const htopDisponible = donneesCourantes?.htop_disponible !== false;
 
@@ -650,66 +646,78 @@ export default function App() {
 
       {/* Timeline salle de contrôle en bas */}
       <div className="glass-panel timeline">
-        <div className="timeline-label">
-          <span>
-            Réf. {formaterTU(heureRef)} · {pointsActuels.length} pts /{" "}
-            {cellulesActuelles.length} cell.
-          </span>
-          <span className="heure-actuelle">
-            {formaterJourTU(heureAffichee)} {formaterTU(heureAffichee)} (H+
-            {echeanceCourante})
-            {echeanceManquante && (
-              <span className="warn-inline"> — données partielles</span>
-            )}
-          </span>
-          <span>H+{previsions[previsions.length - 1]?.heure}</span>
-        </div>
+        {aucunePrevision ? (
+          <div className="timeline-label" style={{ marginBottom: 0 }}>
+            <span>Réf. {formaterTU(heureRef)} · 0 pt / 0 cell.</span>
+            <span className="heure-actuelle">
+              Aucune cellule convective détectée sur H+0..H+18 (temps calme)
+            </span>
+            <span>{donnees.run_modele || "N/A"}</span>
+          </div>
+        ) : (
+          <>
+            <div className="timeline-label">
+              <span>
+                Réf. {formaterTU(heureRef)} · {pointsActuels.length} pts /{" "}
+                {cellulesActuelles.length} cell.
+              </span>
+              <span className="heure-actuelle">
+                {formaterJourTU(heureAffichee)} {formaterTU(heureAffichee)} (H+
+                {echeanceCourante})
+                {echeanceManquante && (
+                  <span className="warn-inline"> — données partielles</span>
+                )}
+              </span>
+              <span>H+{previsions[previsions.length - 1]?.heure}</span>
+            </div>
 
-        <div className="timeline-controls">
-          <button
-            type="button"
-            className={`btn-play ${lectureActive ? "active" : ""}`}
-            onClick={() => setLectureActive((a) => !a)}
-            aria-label={
-              lectureActive
-                ? "Mettre l'animation en pause"
-                : "Lancer l'animation"
-            }
-          >
-            {lectureActive ? "⏸" : "▶"}
-          </button>
+            <div className="timeline-controls">
+              <button
+                type="button"
+                className={`btn-play ${lectureActive ? "active" : ""}`}
+                onClick={() => setLectureActive((a) => !a)}
+                aria-label={
+                  lectureActive
+                    ? "Mettre l'animation en pause"
+                    : "Lancer l'animation"
+                }
+              >
+                {lectureActive ? "⏸" : "▶"}
+              </button>
 
-          <button
-            type="button"
-            className="btn-speed"
-            onClick={() => setVitesseIdx((v) => (v + 1) % VITESSES.length)}
-            title="Vitesse d'animation"
-          >
-            {VITESSES[vitesseIdx].label}
-          </button>
+              <button
+                type="button"
+                className="btn-speed"
+                onClick={() => setVitesseIdx((v) => (v + 1) % VITESSES.length)}
+                title="Vitesse d'animation"
+              >
+                {VITESSES[vitesseIdx].label}
+              </button>
 
-          <input
-            type="range"
-            min={0}
-            max={previsions.length - 1}
-            value={indexSur}
-            onChange={(e) => changerHeure(e.target.value)}
-            aria-label="Sélectionner l'échéance"
-          />
-        </div>
+              <input
+                type="range"
+                min={0}
+                max={previsions.length - 1}
+                value={indexSur}
+                onChange={(e) => changerHeure(e.target.value)}
+                aria-label="Sélectionner l'échéance"
+              />
+            </div>
 
-        <div className="timeline-ticks">
-          {previsions.map((p, idx) => (
-            <button
-              key={p.heure}
-              type="button"
-              className={`tick-btn ${idx === indexSur ? "active" : ""}`}
-              onClick={() => changerHeure(idx)}
-            >
-              +{p.heure}h
-            </button>
-          ))}
-        </div>
+            <div className="timeline-ticks">
+              {previsions.map((p, idx) => (
+                <button
+                  key={p.heure}
+                  type="button"
+                  className={`tick-btn ${idx === indexSur ? "active" : ""}`}
+                  onClick={() => changerHeure(idx)}
+                >
+                  +{p.heure}h
+                </button>
+              ))}
+            </div>
+          </>
+        )}
       </div>
     </div>
   );
