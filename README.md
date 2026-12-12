@@ -1,16 +1,38 @@
-# React + Vite
+# Orage Control — Prévision Convective (ATFCM / LFEE ACC)
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+Outil web de visualisation des cellules convectives (CB) et d'aide à la décision ATFCM sur la France et les pays limitrophes (Angleterre, Belgique, Allemagne, Suisse, Italie), avec contour du secteur **LFEE ACC**.
 
-Currently, two official plugins are available:
+## Architecture
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+### 1. Pipeline météo Python (`generer_meteo.py` + `clustering_orages.py`)
+- Interroge l'API **DWD Opendata NWP v1** en mode hybride :
+  - **ICON-D2 (~2,2 km)** sur le cœur Europe (`CAPE_ML`, `CIN_ML`, `DBZ_CMAX >= 35 dBZ`)
+  - **ICON-EU (~7 km)** en périphérie et en repli (`CAPE_ML`, `CIN_ML`, `HTOP_CON >= 2500 m`)
+- Regroupe les points convectifs en cellules via DBSCAN (`clustering_orages.py`) : enveloppe concave/convexe lissée (Chaikin), capsule pour amas de 2 points/colinéaires, taux de couverture, sommet (`FL`), suivi temporel par IoU + advection (`vitesse_kmh`, `cap_deg`), et traçabilité du déclencheur (`htop_disponible`).
+- Génère `public/previsions_orages.json` (écriture atomique). Une copie estivale de démonstration est conservée dans `public/demo_24aout.json`.
 
-## React Compiler
+### 2. Interface web (`src/`)
+- **React 19 + Vite + MapLibre GL** :
+  - Nappe CAPE continue, cellules CB lissées avec halo doux, badges `FL` + tendance, et contour `LFEE ACC` (`public/secteurs_atc.geojson`).
+  - Bascule **Temps réel / Démo 24 août** (repli automatique sur la démo si le run temps réel est calme sans cellule).
+  - Recherche de lieux (**Photon / OSM**), radar pluie observé (**RainViewer**), et fiche consensus multi-modèles alignée sur l'heure sélectionnée (**Open-Meteo** : AROME, ICON-D2, ICON-EU, ARPEGE, ECMWF).
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## Commandes utiles
 
-## Expanding the ESLint configuration
+### Frontend
+```bash
+npm install
+npm run dev      # serveur local http://localhost:5173/mon-projet-orage/
+npm run lint     # ESLint
+npm run build    # build production dans dist/
+```
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+### Pipeline Python (`.venv`)
+```bash
+python -m venv .venv
+.\.venv\Scripts\pip install -r requirements.txt
+.\.venv\Scripts\python generer_meteo.py
+```
+
+## Déploiement
+Le workflow GitHub Actions (`.github/workflows/meteo.yml`) exécute `generer_meteo.py` toutes les 3 h, commit `public/previsions_orages.json` s'il a changé, exécute `npm run lint` + `npm run build` et déploie sur GitHub Pages.
