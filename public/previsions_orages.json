@@ -1,18 +1,11 @@
 {
-  "genere_le": "2026-12-12T14:43:47Z",
+  "genere_le": "2026-12-12T15:15:40Z",
   "heure_reference": "2026-12-12T12:00:00Z",
   "run_modele": "12Z",
+  "run_d2": "12Z",
   "timezone": "UTC",
   "pas_horaires": [],
-  "echeances_manquantes": [
-    12,
-    13,
-    14,
-    15,
-    16,
-    17,
-    18
-  ],
+  "echeances_manquantes": [],
   "previsions": [],
-  "source": "ICON-EU (via DWD Opendata v1)"
+  "source": "ICON-D2 + ICON-EU (DWD v1)"
 }
