@@ -1,2 +1,9 @@
 node_modules/
 dist/
+__pycache__/
+tmp_icon/
+*.grib2
+*.idx
+*.tmp
+.venv/
+*.V1

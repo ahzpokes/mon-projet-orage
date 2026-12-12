@@ -1,154 +1,523 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
-import { MapboxOverlay } from "@deck.gl/mapbox";
-import { ContourLayer } from "@deck.gl/aggregation-layers";
-import { ScatterplotLayer } from "@deck.gl/layers";
+import { lisserPolygoneGeoJSON } from "./utils/meteo";
 
-export function couleurCAPE(cape) {
-  if (cape < 500) return [0, 0, 0, 0];
-  if (cape < 1500) return [255, 220, 50, 160];
-  if (cape < 2500) return [255, 140, 0, 180];
-  return [220, 50, 200, 200];
+function iconeTendanceLabel(tendance) {
+  if (tendance === "en_developpement") return " ↗";
+  if (tendance === "stable") return " →";
+  if (tendance === "en_dissipation") return " ↘";
+  return "";
 }
 
-export function texteRisque(cape) {
-  if (cape < 500) return "Négligeable";
-  if (cape < 1500) return "Risque modéré";
-  if (cape < 2500) return "Risque fort";
-  return "Risque extrême";
+function construirePointsFC(points) {
+  const features = [];
+  for (const p of points) {
+    const lon = Number(p.lon);
+    const lat = Number(p.lat);
+    const cape = Number(p.cape);
+    if (!Number.isFinite(lon) || !Number.isFinite(lat) || !Number.isFinite(cape) || cape < 500) {
+      continue;
+    }
+    features.push({
+      type: "Feature",
+      geometry: { type: "Point", coordinates: [lon, lat] },
+      properties: {
+        cape,
+        cin: Number(p.cin ?? 0),
+        top_cb: Number(p.top_cb ?? 0),
+        modele: p.modele || "ICON-EU",
+      },
+    });
+  }
+  return { type: "FeatureCollection", features };
 }
 
-export default function CarteMeteo({ points = [], onSurvol }) {
-  const overlayRef = useRef(null);
+function construireCellulesFC(cellules) {
+  const features = [];
+  const labelFeatures = [];
+  for (const cell of cellules) {
+    if (!cell?.polygone_geojson) continue;
+    const props = {
+      id: cell.id,
+      classe_couverture: cell.classe_couverture,
+      tendance: cell.tendance,
+      classe_sommet: cell.classe_sommet,
+      couverture_pct: cell.couverture_pct,
+      cape_max: cell.cape_max,
+      cin_min: cell.cin_min,
+      top_cb_fl_max: cell.top_cb_fl_max,
+      label_fl: `FL${cell.top_cb_fl_max}${iconeTendanceLabel(cell.tendance)}`,
+      nb_points: cell.nb_points,
+      aire_km2: cell.aire_km2,
+      lat_centre: cell.lat_centre,
+      lon_centre: cell.lon_centre,
+    };
+    features.push({
+      type: "Feature",
+      geometry: lisserPolygoneGeoJSON(cell.polygone_geojson, 2),
+      properties: props,
+    });
+    if (Number.isFinite(cell.lon_centre) && Number.isFinite(cell.lat_centre)) {
+      labelFeatures.push({
+        type: "Feature",
+        geometry: { type: "Point", coordinates: [cell.lon_centre, cell.lat_centre] },
+        properties: props,
+      });
+    }
+  }
+  return {
+    polys: { type: "FeatureCollection", features },
+    labels: { type: "FeatureCollection", features: labelFeatures },
+  };
+}
+
+export default function CarteMeteo({
+  points = [],
+  cellules = [],
+  showHeatmap = true,
+  showCellules = true,
+  showLabels = true,
+  showRadar = false,
+  radarTileUrl = null,
+  selectedCellId = null,
+  focusTarget = null,
+  onSurvol,
+  onCellSelect,
+}) {
   const containerRef = useRef(null);
+  const mapRef = useRef(null);
+  const loadedRef = useRef(false);
+
+  const onSurvolRef = useRef(onSurvol);
+  const onCellSelectRef = useRef(onCellSelect);
+
+  const pointsMemo = useMemo(() => construirePointsFC(points), [points]);
+  const cellulesMemo = useMemo(() => construireCellulesFC(cellules), [cellules]);
+
+  const latestRef = useRef({
+    pointsFC: pointsMemo,
+    cellulesFC: cellulesMemo,
+    cellulesRaw: cellules,
+    showHeatmap,
+    showCellules,
+    showLabels,
+    showRadar,
+    radarTileUrl,
+    selectedCellId,
+  });
+
+  useEffect(() => {
+    onSurvolRef.current = onSurvol;
+    onCellSelectRef.current = onCellSelect;
+    latestRef.current = {
+      pointsFC: pointsMemo,
+      cellulesFC: cellulesMemo,
+      cellulesRaw: cellules,
+      showHeatmap,
+      showCellules,
+      showLabels,
+      showRadar,
+      radarTileUrl,
+      selectedCellId,
+    };
+  }, [
+    onSurvol,
+    onCellSelect,
+    pointsMemo,
+    cellulesMemo,
+    cellules,
+    showHeatmap,
+    showCellules,
+    showLabels,
+    showRadar,
+    radarTileUrl,
+    selectedCellId,
+  ]);
 
   useEffect(() => {
     const map = new maplibregl.Map({
       container: containerRef.current,
       style: "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
-      center: [2.5, 46.5],
-      zoom: 4.5,
-      minZoom: 4.5,
-      maxZoom: 4.5,
+      center: [5.5, 47.0],
+      zoom: 4.8,
+      minZoom: 3.8,
+      maxZoom: 11,
+      maxBounds: [
+        [-12, 34],
+        [22, 59],
+      ],
       scrollZoom: true,
       attributionControl: false,
     });
 
     map.addControl(
-  new maplibregl.NavigationControl({
-    showCompass: false,
-  }),
-  "bottom-right"
-);
-
+      new maplibregl.NavigationControl({ showCompass: false }),
+      "bottom-right"
+    );
+    map.addControl(
+      new maplibregl.ScaleControl({ maxWidth: 110, unit: "metric" }),
+      "bottom-left"
+    );
     map.addControl(
       new maplibregl.AttributionControl({ compact: true }),
       "bottom-left"
     );
 
-    const overlay = new MapboxOverlay({
-      interleaved: false,
-      layers: [],
+    map.on("load", () => {
+      loadedRef.current = true;
+      const cur = latestRef.current;
+
+      map.addSource("cape-points", { type: "geojson", data: cur.pointsFC });
+      map.addSource("cellules-polys", { type: "geojson", data: cur.cellulesFC.polys });
+      map.addSource("cellules-labels-src", { type: "geojson", data: cur.cellulesFC.labels });
+
+      // 1. Nappe CAPE continue (style Windy)
+      map.addLayer({
+        id: "cape-heatmap",
+        type: "heatmap",
+        source: "cape-points",
+        layout: {
+          visibility: cur.showHeatmap ? "visible" : "none",
+        },
+        paint: {
+          "heatmap-weight": [
+            "interpolate",
+            ["linear"],
+            ["get", "cape"],
+            400, 0.1,
+            1000, 0.45,
+            2000, 0.78,
+            3200, 1.0,
+          ],
+          "heatmap-intensity": [
+            "interpolate",
+            ["linear"],
+            ["zoom"],
+            4, 0.85,
+            8, 1.5,
+          ],
+          "heatmap-radius": [
+            "interpolate",
+            ["linear"],
+            ["zoom"],
+            4, 14,
+            6, 26,
+            9, 48,
+          ],
+          "heatmap-color": [
+            "interpolate",
+            ["linear"],
+            ["heatmap-density"],
+            0, "rgba(0, 0, 0, 0)",
+            0.15, "rgba(56, 189, 248, 0.35)",
+            0.35, "rgba(250, 204, 21, 0.58)",
+            0.60, "rgba(249, 115, 22, 0.72)",
+            0.82, "rgba(236, 72, 153, 0.82)",
+            1.0, "rgba(168, 85, 247, 0.90)",
+          ],
+          "heatmap-opacity": 0.78,
+          "heatmap-opacity-transition": { duration: 300 },
+        },
+      });
+
+      // 2. Remplissage cellules CB lissées
+      map.addLayer({
+        id: "cellules-fill",
+        type: "fill",
+        source: "cellules-polys",
+        layout: {
+          visibility: cur.showCellules ? "visible" : "none",
+        },
+        paint: {
+          "fill-color": [
+            "match",
+            ["get", "classe_couverture"],
+            "forte", "#e879f9",
+            "moyenne", "#fb923c",
+            "eparse", "#facc15",
+            "#94a3b8",
+          ],
+          "fill-opacity": [
+            "match",
+            ["get", "classe_couverture"],
+            "forte", 0.22,
+            "moyenne", 0.16,
+            "eparse", 0.10,
+            0.08,
+          ],
+        },
+      });
+
+      // 3. Halo doux autour des cellules (sans lignes sèches ni pointillés)
+      map.addLayer({
+        id: "cellules-glow",
+        type: "line",
+        source: "cellules-polys",
+        layout: {
+          visibility: cur.showCellules ? "visible" : "none",
+          "line-cap": "round",
+          "line-join": "round",
+        },
+        paint: {
+          "line-color": [
+            "match",
+            ["get", "classe_couverture"],
+            "forte", "#e879f9",
+            "moyenne", "#fb923c",
+            "eparse", "#facc15",
+            "#94a3b8",
+          ],
+          "line-width": 6,
+          "line-blur": 7,
+          "line-opacity": 0.32,
+        },
+      });
+
+      // 4. Contour discret au survol uniquement
+      map.addLayer({
+        id: "cellules-hover",
+        type: "line",
+        source: "cellules-polys",
+        filter: ["==", ["get", "id"], ""],
+        layout: {
+          visibility: cur.showCellules ? "visible" : "none",
+          "line-cap": "round",
+          "line-join": "round",
+        },
+        paint: {
+          "line-color": "#7dd3fc",
+          "line-width": 1.6,
+          "line-opacity": 0.85,
+        },
+      });
+
+      // 5. Contour sélection active
+      map.addLayer({
+        id: "cellules-selected",
+        type: "line",
+        source: "cellules-polys",
+        filter: ["==", ["get", "id"], cur.selectedCellId || ""],
+        layout: {
+          visibility: cur.showCellules ? "visible" : "none",
+          "line-cap": "round",
+          "line-join": "round",
+        },
+        paint: {
+          "line-color": "#ffffff",
+          "line-width": 2.4,
+          "line-opacity": 0.95,
+        },
+      });
+
+      // 6. Badges sommet FL + tendance
+      map.addLayer({
+        id: "cellules-labels",
+        type: "symbol",
+        source: "cellules-labels-src",
+        layout: {
+          visibility: cur.showCellules && cur.showLabels ? "visible" : "none",
+          "text-field": ["get", "label_fl"],
+          "text-size": 11,
+          "text-allow-overlap": false,
+          "text-padding": 4,
+        },
+        paint: {
+          "text-color": [
+            "match",
+            ["get", "tendance"],
+            "en_developpement", "#6ee7b7",
+            "#f8fafc",
+          ],
+          "text-halo-color": "rgba(7, 11, 20, 0.9)",
+          "text-halo-width": 1.6,
+        },
+      });
     });
 
-    map.addControl(overlay);
-    overlayRef.current = overlay;
+    map.on("mousemove", (e) => {
+      if (!loadedRef.current || !onSurvolRef.current) return;
+
+      const cur = latestRef.current;
+      if (cur.showCellules && map.getLayer("cellules-fill")) {
+        const hits = map.queryRenderedFeatures(e.point, {
+          layers: ["cellules-fill"],
+        });
+        if (hits.length > 0) {
+          map.getCanvas().style.cursor = "pointer";
+          const p = hits[0].properties;
+          if (map.getLayer("cellules-hover")) {
+            map.setFilter("cellules-hover", ["==", ["get", "id"], p.id]);
+          }
+          onSurvolRef.current({
+            type: "cellule",
+            id: p.id,
+            classe_sommet: p.classe_sommet,
+            classe_couverture: p.classe_couverture,
+            couverture_pct: Number(p.couverture_pct),
+            tendance: p.tendance,
+            cape_max: Number(p.cape_max),
+            top_cb_fl_max: Number(p.top_cb_fl_max),
+            nb_points: Number(p.nb_points),
+            x: e.point.x,
+            y: e.point.y,
+          });
+          return;
+        }
+      }
+
+      map.getCanvas().style.cursor = "";
+      if (map.getLayer("cellules-hover")) {
+        map.setFilter("cellules-hover", ["==", ["get", "id"], ""]);
+      }
+
+      // Sinon recherche du point convectif le plus proche à l'écran (<= 18 px)
+      let meilleur = null;
+      let distMinSq = 18 * 18;
+      for (const feat of cur.pointsFC.features) {
+        const [lon, lat] = feat.geometry.coordinates;
+        const proj = map.project([lon, lat]);
+        const dx = proj.x - e.point.x;
+        const dy = proj.y - e.point.y;
+        const dSq = dx * dx + dy * dy;
+        if (dSq <= distMinSq) {
+          distMinSq = dSq;
+          meilleur = feat.properties;
+        }
+      }
+
+      if (meilleur) {
+        onSurvolRef.current({
+          type: "point",
+          cape: Number(meilleur.cape),
+          top_cb: Number(meilleur.top_cb),
+          modele: meilleur.modele,
+          x: e.point.x,
+          y: e.point.y,
+        });
+      } else {
+        onSurvolRef.current(null);
+      }
+    });
+
+    map.on("click", "cellules-fill", (e) => {
+      if (!e.features?.length || !onCellSelectRef.current) return;
+      const cellId = e.features[0].properties?.id;
+      const found = latestRef.current.cellulesRaw.find((c) => c.id === cellId);
+      if (found) onCellSelectRef.current(found);
+    });
+
+    map.getCanvas().addEventListener("mouseleave", () => {
+      if (map.getLayer("cellules-hover")) {
+        map.setFilter("cellules-hover", ["==", ["get", "id"], ""]);
+      }
+      if (onSurvolRef.current) onSurvolRef.current(null);
+    });
+
+    mapRef.current = map;
 
     return () => {
-      overlayRef.current = null;
+      loadedRef.current = false;
+      mapRef.current = null;
       map.remove();
     };
   }, []);
 
+  // Mise à jour des données sans recréer les couches
   useEffect(() => {
-    if (!overlayRef.current) return;
+    const map = mapRef.current;
+    if (!map || !loadedRef.current) return;
+    map.getSource("cape-points")?.setData(pointsMemo);
+    map.getSource("cellules-polys")?.setData(cellulesMemo.polys);
+    map.getSource("cellules-labels-src")?.setData(cellulesMemo.labels);
+  }, [pointsMemo, cellulesMemo]);
 
-    // Conversion stricte : évite les problèmes si cape/lat/lon viennent du JSON sous forme de texte.
-    const orages = (Array.isArray(points) ? points : [])
-      .map((point) => ({
-        ...point,
-        lon: Number(point.lon),
-        lat: Number(point.lat),
-        cape: Number(point.cape),
-      }))
-      .filter(
-        (point) =>
-          Number.isFinite(point.lon) &&
-          Number.isFinite(point.lat) &&
-          Number.isFinite(point.cape) &&
-          point.cape >= 500
+  // Visibilité des couches et sélection
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !loadedRef.current) return;
+
+    if (map.getLayer("cape-heatmap")) {
+      map.setLayoutProperty("cape-heatmap", "visibility", showHeatmap ? "visible" : "none");
+    }
+
+    const visCell = showCellules ? "visible" : "none";
+    for (const id of [
+      "cellules-fill",
+      "cellules-glow",
+      "cellules-hover",
+      "cellules-selected",
+    ]) {
+      if (map.getLayer(id)) {
+        map.setLayoutProperty(id, "visibility", visCell);
+      }
+    }
+
+    if (map.getLayer("cellules-selected")) {
+      map.setFilter("cellules-selected", ["==", ["get", "id"], selectedCellId || ""]);
+    }
+
+    if (map.getLayer("cellules-labels")) {
+      map.setLayoutProperty(
+        "cellules-labels",
+        "visibility",
+        showCellules && showLabels ? "visible" : "none"
       );
+    }
+  }, [showHeatmap, showCellules, showLabels, selectedCellId]);
 
-    console.log("Points météo reçus :", points.length);
-    console.log("Points orageux affichables :", orages.length);
-    console.log("Premier point orageux :", orages[0]);
+  // Couche radar RainViewer optionnelle
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !loadedRef.current) return;
 
-    overlayRef.current.setProps({
-      layers: [
-        new ContourLayer({
-          id: "orages-contours",
-          data: orages,
-          getPosition: (d) => [d.lon, d.lat],
-          getWeight: (d) => d.cape,
+    const hasLayer = Boolean(map.getLayer("rainviewer-radar"));
+    const hasSource = Boolean(map.getSource("rainviewer-src"));
 
-          // En mètres. 30 km rend les cellules assez jointives
-          // pour former une nappe météo fluide.
-          cellSize: 30000,
-          aggregation: "MAX",
-          gpuAggregation: true,
+    if (!showRadar || !radarTileUrl) {
+      if (hasLayer) map.setLayoutProperty("rainviewer-radar", "visibility", "none");
+      return;
+    }
 
-          // Une plage [min, max] = une nappe remplie (isobande).
-          // Le dernier plafond est volontairement haut pour inclure
-          // toutes les valeurs CAPE élevées.
-          contours: [
-            {
-              threshold: [500, 1500],
-              color: [255, 220, 50, 140],
-              zIndex: 1,
-            },
-            {
-              threshold: [1500, 2500],
-              color: [255, 140, 0, 170],
-              zIndex: 2,
-            },
-            {
-              threshold: [2500, 10000],
-              color: [220, 50, 200, 200],
-              zIndex: 3,
-            },
-          ],
-          pickable: false,
-        }),
+    if (hasSource) {
+      map.removeLayer("rainviewer-radar");
+      map.removeSource("rainviewer-src");
+    }
 
-        // Couche invisible : elle sert uniquement au survol des données.
-        new ScatterplotLayer({
-          id: "orages-interactifs",
-          data: orages,
-          getPosition: (d) => [d.lon, d.lat],
-          getRadius: 25000,
-          radiusUnits: "meters",
-          getFillColor: [0, 0, 0, 0],
-          getLineColor: [0, 0, 0, 0],
-          pickable: true,
-
-          onHover: ({ object }) => {
-            if (!onSurvol) return;
-
-            onSurvol(
-              object
-                ? {
-                    cape: object.cape,
-                    top_cb: object.top_cb,
-                    modele: object.modele,
-                  }
-                : null
-            );
-          },
-        }),
-      ],
+    map.addSource("rainviewer-src", {
+      type: "raster",
+      tiles: [radarTileUrl],
+      tileSize: 256,
+      attribution: "Radar météo par RainViewer",
     });
-  }, [points, onSurvol]);
+
+    const beforeId = map.getLayer("cellules-fill") ? "cellules-fill" : undefined;
+    map.addLayer(
+      {
+        id: "rainviewer-radar",
+        type: "raster",
+        source: "rainviewer-src",
+        paint: {
+          "raster-opacity": 0.58,
+          "raster-fade-duration": 200,
+        },
+      },
+      beforeId
+    );
+  }, [showRadar, radarTileUrl]);
+
+  // Centrage fluide (clic cellule ou recherche Photon)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !focusTarget) return;
+    if (!Number.isFinite(focusTarget.lon) || !Number.isFinite(focusTarget.lat)) return;
+    map.flyTo({
+      center: [focusTarget.lon, focusTarget.lat],
+      zoom: focusTarget.zoom || 7.5,
+      duration: 900,
+      essential: true,
+    });
+  }, [focusTarget]);
 
   return (
     <div

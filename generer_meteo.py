@@ -7,6 +7,11 @@ import requests
 import pandas as pd
 import xarray as xr
 from datetime import datetime, timedelta, timezone
+import certifi
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+from clustering_orages import traiter_previsions_orages
 
 # Masquer les warnings de cfgrib
 warnings.filterwarnings("ignore", message="Ignoring index file")
@@ -15,27 +20,22 @@ warnings.filterwarnings("ignore", message="Ignoring index file")
 DOSSIER_TMP = "./tmp_icon"
 FICHIER_SORTIE = "public/previsions_orages.json"
 
-# Boîte englobante France métropolitaine élargie (Corse incluse)
-LAT_MIN, LAT_MAX = 41.0, 51.5
-LON_MIN, LON_MAX = -5.5, 9.5
+# Boîte englobante France + pays limitrophes (Angleterre, Belgique, Allemagne, Suisse, Italie)
+LAT_MIN, LAT_MAX = 37.0, 55.5
+LON_MIN, LON_MAX = -6.5, 18.5
 
 # Seuils de détection Convective / CB
 SEUIL_CAPE_MIN = 500      # J/kg
 SEUIL_CIN_MAX = 50        # J/kg (CIN ICON : positif, sentinelle -999.9 = pas de parcelle convective)
 SEUIL_HTOP_CON_MIN = 2500 # m : convection profonde uniquement (élimine la convection peu profonde)
 
-# Échéances à récupérer (filtre ATFCM : 0 à 9h, puis 12, 15, 18, 21, 24h)
-# Note : ICON-EU tourne toutes les 3h (00/03/06/.../21Z).
-# Les runs intermédiaires 03/09/15/21Z ne publient que jusqu'à ~+30h :
-# nos échéances (max +24h) restent couvertes.
+# Échéances à récupérer : 0 à 18h (pas horaire)
 ECHEANCES_CIBLES = list(range(0, 19)) # [0, 1, 2, ..., 18]
 
 # Paramètres GRIB à télécharger.
-# HTOP_CON = sommet du nuage convectif calculé par le modèle : c'est le "déclencheur"
-# qui distingue l'instabilité potentielle (CAPE/CIN) de la convection réellement déclenchée.
 PARAMETRES = ["CAPE_ML", "CIN_ML", "HTOP_CON"]
 
-TIMEOUT_HTTP = 30  # secondes
+TIMEOUT_HTTP = 60  # augmenté pour plus de robustesse
 
 
 def calculer_top_cb_empirique(cape: float) -> int:
@@ -88,22 +88,22 @@ def trouver_dernier_run() -> datetime:
     run_test = maintenant.replace(hour=heure_run, minute=0, second=0, microsecond=0)
 
     print(">> Recherche du dernier run ICON-EU disponible...")
+    session = requests.Session()
+    retries = Retry(total=3, backoff_factor=1, status_forcelist=[500, 502, 503, 504])
+    session.mount('https://', HTTPAdapter(max_retries=retries))
+
     for _ in range(8):
-        # On teste l'échéance 0 qui est toujours la première publiée
         url = generer_url(run_test, "CAPE_ML", 0)
         print(f"   Test du run {run_test.strftime('%H')}Z...")
-
         try:
-            reponse = requests.get(url, stream=True, timeout=TIMEOUT_HTTP)
+            reponse = session.get(url, stream=True, timeout=TIMEOUT_HTTP, verify=certifi.where())
             code = reponse.status_code
             reponse.close()
-
             if code == 200:
                 print(f"   -> Run {run_test.strftime('%H')}Z trouvé !")
                 return run_test
         except requests.RequestException:
             pass
-
         run_test -= timedelta(hours=3)
 
     raise Exception("Impossible de trouver un run récent sur les dernières 24h.")
@@ -111,59 +111,82 @@ def trouver_dernier_run() -> datetime:
 
 def telecharger_et_decompresser(url: str, chemin_dest: str) -> bool:
     """Télécharge et décompresse. True si succès, False si 404, exception sinon."""
-    reponse = requests.get(url, timeout=TIMEOUT_HTTP)
-    if reponse.status_code == 404:
+    session = requests.Session()
+    retries = Retry(total=3, backoff_factor=1, status_forcelist=[500, 502, 503, 504])
+    session.mount('https://', HTTPAdapter(max_retries=retries))
+
+    try:
+        reponse = session.get(url, timeout=TIMEOUT_HTTP, verify=certifi.where())
+        if reponse.status_code == 404:
+            return False
+        reponse.raise_for_status()
+        with open(chemin_dest, "wb") as f:
+            f.write(bz2.decompress(reponse.content))
+        return True
+    except requests.RequestException as e:
+        print(f"   [!] Erreur téléchargement {url} : {e}")
         return False
-    reponse.raise_for_status()
-    with open(chemin_dest, "wb") as f:
-        f.write(bz2.decompress(reponse.content))
-    return True
 
 
 def charger_grille_france(fichier: str) -> pd.DataFrame:
     """Ouvre un GRIB2, filtre sur la bbox France (optimisé RAM : filtrage xarray
     AVANT conversion pandas) et convertit les longitudes en -180/+180.
-    Retourne un DataFrame [latitude, longitude, <nom_variable>]."""
-    ds = xr.open_dataset(fichier, engine="cfgrib")
-    nom_var = list(ds.data_vars)[0]
+    Retourne un DataFrame [latitude, longitude, <nom_variable>].
+    En cas d'erreur, retourne un DataFrame vide."""
+    if not os.path.exists(fichier):
+        return pd.DataFrame(columns=['latitude', 'longitude', 'valeur'])
 
-    # Filtrage en coordonnées NATIVES 0-360 (triées, sans discontinuité au méridien).
-    # La bbox France -5.5/+9.5 devient deux intervalles : [354.5, 360] et [0, 9.5].
-    mask = (
-        (ds['latitude'] >= LAT_MIN) & (ds['latitude'] <= LAT_MAX) &
-        (
-            ((ds['longitude'] >= 360 + LON_MIN) & (ds['longitude'] <= 360)) |
-            ((ds['longitude'] >= 0) & (ds['longitude'] <= LON_MAX))
-        )
-    )
-    df = ds.where(mask, drop=True).to_dataframe().reset_index()
-    df = df.dropna(subset=[nom_var])
+    try:
+        with xr.open_dataset(fichier, engine="cfgrib") as ds:
+            nom_var = list(ds.data_vars)[0]
 
-    # Conversion en -180/+180 APRÈS le filtrage (sûr sur un DataFrame)
-    df['longitude'] = ((df['longitude'] + 180) % 360) - 180
+            # Filtrage en coordonnées NATIVES 0-360 (triées, sans discontinuité au méridien).
+            # La bbox France -5.5/+9.5 devient deux intervalles : [354.5, 360] et [0, 9.5].
+            mask = (
+                (ds['latitude'] >= LAT_MIN) & (ds['latitude'] <= LAT_MAX) &
+                (
+                    ((ds['longitude'] >= 360 + LON_MIN) & (ds['longitude'] <= 360)) |
+                    ((ds['longitude'] >= 0) & (ds['longitude'] <= LON_MAX))
+                )
+            )
+            df = ds.where(mask, drop=True).to_dataframe().reset_index()
 
-    return df[['latitude', 'longitude', nom_var]]
+        df = df.dropna(subset=[nom_var])
+
+        # Conversion en -180/+180 APRÈS le filtrage (sûr sur un DataFrame)
+        df['longitude'] = ((df['longitude'] + 180) % 360) - 180
+
+        return df[['latitude', 'longitude', nom_var]]
+    except Exception as e:
+        print(f"   [!] Erreur lecture GRIB2 {fichier} : {e}")
+        return pd.DataFrame(columns=['latitude', 'longitude', 'valeur'])
 
 
 def extraire_points_orages(fichiers: dict) -> list:
     """Croise CAPE, CIN et HTOP_CON sur la France et retourne les cellules CB détectées.
     fichiers = {"CAPE_ML": chemin, "CIN_ML": chemin, "HTOP_CON": chemin ou None}"""
     df_cape = charger_grille_france(fichiers["CAPE_ML"])
+    if df_cape.empty:
+        return []  # Pas de données CAPE -> aucun point
+
     df_cin = charger_grille_france(fichiers["CIN_ML"])
+    if df_cin.empty:
+        return []  # Pas de CIN -> impossible de filtrer
 
     df_cape = df_cape.rename(columns={df_cape.columns[2]: 'cape'})
     df_cin = df_cin.rename(columns={df_cin.columns[2]: 'cin'})
-
     df_final = pd.merge(df_cape, df_cin, on=['latitude', 'longitude'])
 
     htop_disponible = fichiers.get("HTOP_CON") is not None
     if htop_disponible:
         df_htop = charger_grille_france(fichiers["HTOP_CON"])
-        df_htop = df_htop.rename(columns={df_htop.columns[2]: 'htop_con'})
-        df_final = pd.merge(df_final, df_htop, on=['latitude', 'longitude'])
-    else:
-        print("   [!] HTOP_CON indisponible : détection CAPE/CIN seuls "
-              "(faux positifs possibles), tops empiriques.")
+        if df_htop.empty:
+            # HTOP_CON présent mais illisible : on continue sans
+            htop_disponible = False
+            print("   [!] HTOP_CON illisible, poursuite avec CAPE/CIN seuls.")
+        else:
+            df_htop = df_htop.rename(columns={df_htop.columns[2]: 'htop_con'})
+            df_final = pd.merge(df_final, df_htop, on=['latitude', 'longitude'])
 
     # Sentinelle CIN DWD : -999.9 = aucune parcelle convective trouvée => point exclu
     df_final = df_final[df_final['cin'] > -900]
@@ -175,6 +198,9 @@ def extraire_points_orages(fichiers: dict) -> list:
         condition_cb &= (df_final['htop_con'] >= SEUIL_HTOP_CON_MIN)
 
     df_orages = df_final[condition_cb].copy()
+
+    if df_orages.empty:
+        return []
 
     # Top CB : priorité au sommet convectif du modèle, sinon formule empirique CAPE
     if htop_disponible:
@@ -223,11 +249,7 @@ def main():
         for param in PARAMETRES:
             chemin = os.path.join(DOSSIER_TMP, f"{param.lower()}_{ech:03d}.grib2")
             url = generer_url(run_dt, param, ech)
-            try:
-                succes = telecharger_et_decompresser(url, chemin)
-            except requests.RequestException as e:
-                print(f"   [!] Erreur réseau {param} H+{ech} : {e}")
-                succes = False
+            succes = telecharger_et_decompresser(url, chemin)
 
             if not succes:
                 if param == "HTOP_CON":
@@ -235,8 +257,7 @@ def main():
                     fichiers[param] = None
                 else:
                     # CAPE ou CIN manquant : échéance inexploitable
-                    print(f"   [!] {param} indisponible pour H+{ech} (run intermédiaire ?), "
-                          f"passage au suivant.")
+                    print(f"   [!] {param} indisponible pour H+{ech}, passage au suivant.")
                     erreur_fatale = True
                     break
             else:
@@ -258,15 +279,19 @@ def main():
     if echeances_manquantes:
         print(f"\n>> Échéances manquantes : {echeances_manquantes}")
 
-    print("\n>> Structuration au format historique...")
+    print("\n>> Structuration au format historique avec clustering des cellules...")
+
+    # --- CLUSTERING DES CELLULES (ajout) ---
+    cellules_par_heure = traiter_previsions_orages(orages_par_heure)
 
     previsions_liste = []
     for h in pas_horaires_dispos:
         validite = run_dt + timedelta(hours=h)
         previsions_liste.append({
-            "heure": h,                                                    # offset H+n (compatibilité frontend)
-            "validite_utc": validite.strftime("%Y-%m-%dT%H:%M:%SZ"),       # heure de validité en TU
-            "points": orages_par_heure[h]
+            "heure": h,
+            "validite_utc": validite.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "points": orages_par_heure.get(h, []),
+            "cellules": cellules_par_heure.get(h, []),   # <-- AJOUT
         })
 
     sortie = {

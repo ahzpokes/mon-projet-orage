@@ -60,7 +60,7 @@ jobs:
       # --------------------------------------------------------
       # 3. Génération du JSON météo
       #    Le script trouve le dernier run ICON-EU disponible,
-      #    télécharge CAPE/CIN/HTOP_CON jusqu'à H+24 et écrit
+      #    télécharge CAPE/CIN/HTOP_CON jusqu'à H+18 et écrit
       #    public/previsions_orages.json (écriture atomique).
       # --------------------------------------------------------
       - name: Génération des prévisions orages
@@ -96,6 +96,9 @@ jobs:
 
       - name: Installation des dépendances Node
         run: npm ci
+
+      - name: Lint du site
+        run: npm run lint
 
       - name: Build du site
         run: npm run build

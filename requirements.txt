@@ -1,5 +1,10 @@
 requests
+certifi
 numpy
+pandas
 xarray
 cfgrib
 eccodes
+scikit-learn
+shapely
+pyproj
