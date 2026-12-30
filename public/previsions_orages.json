@@ -1,8 +1,8 @@
 {
-  "genere_le": "2026-12-29T23:47:56Z",
-  "heure_reference": "2026-12-29T21:00:00Z",
-  "run_modele": "21Z",
-  "run_d2": "21Z",
+  "genere_le": "2026-12-30T06:52:27Z",
+  "heure_reference": "2026-12-30T03:00:00Z",
+  "run_modele": "03Z",
+  "run_d2": "06Z",
   "timezone": "UTC",
   "pas_horaires": [],
   "echeances_manquantes": [],
